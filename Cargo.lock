@@ -491,7 +491,10 @@ dependencies = [
  "image",
  "ndarray",
  "ndarray-rand",
+<<<<<<< HEAD
  "rand 0.8.5",
+=======
+>>>>>>> d732b07 (Implement core neural network components and training pipeline)
 ]
 
 [[package]]
