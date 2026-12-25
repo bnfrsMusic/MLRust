@@ -1,6 +1,6 @@
 use std::fmt;
 use std::marker::PhantomData;
-use std::ops::{Add, Sub, Mul, Neg};
+use std::ops::{Add, Sub, Mul, Div, Neg};
 use crate::backend::Backend;
 use crate::graph::{GRAPH, TensorId, Op};
 
@@ -132,7 +132,7 @@ impl<B: Backend> Tensor<B> {
     // (3) allocate the result in the arena with correct Op tag.
     // -----------------------------------------------------------------------
 
-    /// matrix-vector product: self is [out, in], other is [in] -> [out]
+    /// matrix-vector product: self is \[out, in\], other is \[in\] -> \[out\]
     pub fn matvec(&self, other: &Tensor<B>) -> Tensor<B> {
         GRAPH.with(|g| {
             let mut gr = g.borrow_mut();
@@ -154,7 +154,7 @@ impl<B: Backend> Tensor<B> {
         })
     }
 
-    /// 2-D matrix multiplication: self is [m,k], other is [k,n] -> [m,n]
+    /// 2-D matrix multiplication: self is \[m,k\], other is \[k,n\] -> \[m,n\]
     pub fn matmul(&self, other: &Tensor<B>) -> Tensor<B> {
         GRAPH.with(|g| {
             let mut gr = g.borrow_mut();
@@ -270,7 +270,7 @@ impl<B: Backend> Tensor<B> {
             let n = pd.len() as f32;
             let loss: f32 = pd.iter().zip(td.iter())
                 .map(|(p, t)| {
-                    let pc = p.max(EPS).min(1.0 - EPS);
+                    let pc = p.clamp(EPS, 1.0 - EPS);
                     -(t * pc.ln() + (1.0 - t) * (1.0 - pc).ln())
                 })
                 .sum::<f32>() / n;
@@ -280,78 +280,284 @@ impl<B: Backend> Tensor<B> {
             Tensor::from_id(id)
         })
     }
-}
 
-// ---------------------------------------------------------------------------
-//Operator overloading
-// ---------------------------------------------------------------------------
-
-impl<B: Backend> Add<&Tensor<B>> for &Tensor<B> {
-    type Output = Tensor<B>;
-    fn add(self, rhs: &Tensor<B>) -> Tensor<B> {
+    /// Cross-entropy loss on softmax outputs with one-hot targets:
+    /// `L = -mean(sum_i t_i * log(p_i + eps))`
+    ///
+    /// `self` is typically the output of [`Tensor::softmax`] with shape
+    /// `[batch, num_classes]`; `target` is one-hot with the same shape.
+    pub fn cross_entropy_loss(&self, target: &Tensor<B>) -> Tensor<B> {
         GRAPH.with(|g| {
             let mut gr = g.borrow_mut();
-            let a = gr.storage[self.id.0].data.clone();
-            let b = gr.storage[rhs.id.0].data.clone();
-            assert_eq!(a.len(), b.len(),
-                "Add shape mismatch: {:?} vs {:?}",
-                gr.storage[self.id.0].shape, gr.storage[rhs.id.0].shape);
-            let result = B::add(&a, &b);
-            let shape = gr.storage[self.id.0].shape.clone();
-            let rg = gr.storage[self.id.0].requires_grad
-                   || gr.storage[rhs.id.0].requires_grad;
-            let id = gr.alloc(result, shape, rg, Op::Add(self.id, rhs.id));
+            let pd = gr.storage[self.id.0].data.clone();
+            let td = gr.storage[target.id.0].data.clone();
+            assert_eq!(pd.len(), td.len(), "cross_entropy_loss: shape mismatch");
+
+            const EPS: f32 = 1e-7;
+            let n = pd.len() as f32;
+            let loss: f32 = pd.iter().zip(td.iter())
+                .map(|(p, t)| -t * (p + EPS).ln())
+                .sum::<f32>() / n;
+
+            let rg = gr.storage[self.id.0].requires_grad;
+            let id = gr.alloc(vec![loss], vec![1], rg, Op::CrossEntropyLoss(self.id, target.id));
             Tensor::from_id(id)
         })
     }
-}
 
-impl<B: Backend> Sub<&Tensor<B>> for &Tensor<B> {
-    type Output = Tensor<B>;
-    fn sub(self, rhs: &Tensor<B>) -> Tensor<B> {
-        GRAPH.with(|g| {
-            let mut gr = g.borrow_mut();
-            let a = gr.storage[self.id.0].data.clone();
-            let b = gr.storage[rhs.id.0].data.clone();
-            let result = B::sub(&a, &b);
-            let shape = gr.storage[self.id.0].shape.clone();
-            let rg = gr.storage[self.id.0].requires_grad
-                   || gr.storage[rhs.id.0].requires_grad;
-            let id = gr.alloc(result, shape, rg, Op::Sub(self.id, rhs.id));
-            Tensor::from_id(id)
-        })
-    }
-}
+    // ---- Shape ops ---------------------------------------------------------
 
-impl<B: Backend> Mul<&Tensor<B>> for &Tensor<B> {
-    type Output = Tensor<B>;
-    fn mul(self, rhs: &Tensor<B>) -> Tensor<B> {
-        GRAPH.with(|g| {
-            let mut gr = g.borrow_mut();
-            let a = gr.storage[self.id.0].data.clone();
-            let b = gr.storage[rhs.id.0].data.clone();
-            let result = B::mul_elem(&a, &b);
-            let shape = gr.storage[self.id.0].shape.clone();
-            let rg = gr.storage[self.id.0].requires_grad
-                   || gr.storage[rhs.id.0].requires_grad;
-            let id = gr.alloc(result, shape, rg, Op::ElemMul(self.id, rhs.id));
-            Tensor::from_id(id)
-        })
-    }
-}
-
-impl<B: Backend> Neg for &Tensor<B> {
-    type Output = Tensor<B>;
-    fn neg(self) -> Tensor<B> {
+    /// Softmax over the last dimension.  For a 2-D tensor `[batch, classes]`
+    /// each row is normalized independently; for 1-D the whole vector is
+    /// normalized.  Numerically stable (the backend subtracts the max).
+    pub fn softmax(&self) -> Tensor<B> {
         GRAPH.with(|g| {
             let mut gr = g.borrow_mut();
             let d = gr.storage[self.id.0].data.clone();
             let s = gr.storage[self.id.0].shape.clone();
-            let result = B::neg(&d);
+            let last = if s.is_empty() { d.len() } else { s[s.len() - 1] };
+            // last == 0 implies an empty tensor; max(1) keeps the division safe
+            let outer = d.len() / last.max(1);
+            let mut result = Vec::with_capacity(d.len());
+            for o in 0..outer {
+                result.extend_from_slice(&B::softmax(&d[o * last..(o + 1) * last]));
+            }
             let rg = gr.storage[self.id.0].requires_grad;
-            let id = gr.alloc(result, s, rg, Op::Neg(self.id));
+            let id = gr.alloc(result, s, rg, Op::Softmax(self.id));
             Tensor::from_id(id)
         })
+    }
+
+    /// Transpose a 2-D tensor: `[rows, cols] -> [cols, rows]`.
+    pub fn transpose(&self) -> Tensor<B> {
+        GRAPH.with(|g| {
+            let mut gr = g.borrow_mut();
+            let d = gr.storage[self.id.0].data.clone();
+            let s = gr.storage[self.id.0].shape.clone();
+            assert_eq!(s.len(), 2,
+                "transpose: only 2-D tensors are supported, got {:?}", s);
+            let result = B::transpose(&d, s[0], s[1]);
+            let rg = gr.storage[self.id.0].requires_grad;
+            let id = gr.alloc(result, vec![s[1], s[0]], rg, Op::Transpose(self.id));
+            Tensor::from_id(id)
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Binary tensor operations
+//
+// Every binary op supports two shape rules:
+//   * equal shapes           -> plain elementwise
+//   * rhs shape is a suffix  -> rhs is broadcast over the leading dims of
+//     of the lhs shape          lhs (this is what lets `Linear` add a
+//                             `[out]` bias to a `[batch, out]` activation)
+// ---------------------------------------------------------------------------
+
+fn broadcast_ok(lhs: &[usize], rhs: &[usize]) -> bool {
+    lhs == rhs
+        || (rhs.len() <= lhs.len()
+            && lhs[lhs.len() - rhs.len()..] == *rhs)
+}
+
+fn binary_add<B: Backend>(a: &Tensor<B>, b: &Tensor<B>) -> Tensor<B> {
+    GRAPH.with(|g| {
+        let mut gr = g.borrow_mut();
+        let ad = gr.storage[a.id.0].data.clone();
+        let ash = gr.storage[a.id.0].shape.clone();
+        let bd = gr.storage[b.id.0].data.clone();
+        let bsh = gr.storage[b.id.0].shape.clone();
+        assert!(broadcast_ok(&ash, &bsh),
+            "Add shape mismatch: {:?} vs {:?}", ash, bsh);
+        let result = if ash == bsh {
+            B::add(&ad, &bd)
+        } else {
+            let bl = bd.len();
+            ad.iter().enumerate().map(|(i, &x)| x + bd[i % bl]).collect()
+        };
+        let rg = gr.storage[a.id.0].requires_grad || gr.storage[b.id.0].requires_grad;
+        let id = gr.alloc(result, ash, rg, Op::Add(a.id, b.id));
+        Tensor::from_id(id)
+    })
+}
+
+fn binary_sub<B: Backend>(a: &Tensor<B>, b: &Tensor<B>) -> Tensor<B> {
+    GRAPH.with(|g| {
+        let mut gr = g.borrow_mut();
+        let ad = gr.storage[a.id.0].data.clone();
+        let ash = gr.storage[a.id.0].shape.clone();
+        let bd = gr.storage[b.id.0].data.clone();
+        let bsh = gr.storage[b.id.0].shape.clone();
+        assert!(broadcast_ok(&ash, &bsh),
+            "Sub shape mismatch: {:?} vs {:?}", ash, bsh);
+        let result = if ash == bsh {
+            B::sub(&ad, &bd)
+        } else {
+            let bl = bd.len();
+            ad.iter().enumerate().map(|(i, &x)| x - bd[i % bl]).collect()
+        };
+        let rg = gr.storage[a.id.0].requires_grad || gr.storage[b.id.0].requires_grad;
+        let id = gr.alloc(result, ash, rg, Op::Sub(a.id, b.id));
+        Tensor::from_id(id)
+    })
+}
+
+fn binary_mul<B: Backend>(a: &Tensor<B>, b: &Tensor<B>) -> Tensor<B> {
+    GRAPH.with(|g| {
+        let mut gr = g.borrow_mut();
+        let ad = gr.storage[a.id.0].data.clone();
+        let ash = gr.storage[a.id.0].shape.clone();
+        let bd = gr.storage[b.id.0].data.clone();
+        let bsh = gr.storage[b.id.0].shape.clone();
+        assert!(broadcast_ok(&ash, &bsh),
+            "Mul shape mismatch: {:?} vs {:?}", ash, bsh);
+        let result = if ash == bsh {
+            B::mul_elem(&ad, &bd)
+        } else {
+            let bl = bd.len();
+            ad.iter().enumerate().map(|(i, &x)| x * bd[i % bl]).collect()
+        };
+        let rg = gr.storage[a.id.0].requires_grad || gr.storage[b.id.0].requires_grad;
+        let id = gr.alloc(result, ash, rg, Op::ElemMul(a.id, b.id));
+        Tensor::from_id(id)
+    })
+}
+
+fn neg_tensor<B: Backend>(a: &Tensor<B>) -> Tensor<B> {
+    GRAPH.with(|g| {
+        let mut gr = g.borrow_mut();
+        let d = gr.storage[a.id.0].data.clone();
+        let s = gr.storage[a.id.0].shape.clone();
+        let result = B::neg(&d);
+        let rg = gr.storage[a.id.0].requires_grad;
+        let id = gr.alloc(result, s, rg, Op::Neg(a.id));
+        Tensor::from_id(id)
+    })
+}
+
+/// Generate all four ownership combinations (`Tensor op Tensor`,
+/// `Tensor op &Tensor`, `&Tensor op Tensor`, `&Tensor op &Tensor`) so users
+/// can write `a + b` as well as `&a + &b`.
+macro_rules! impl_tensor_binop {
+    ($tr:ident, $method:ident, $helper:ident) => {
+        impl<B: Backend> $tr<&Tensor<B>> for &Tensor<B> {
+            type Output = Tensor<B>;
+            fn $method(self, rhs: &Tensor<B>) -> Tensor<B> { $helper(self, rhs) }
+        }
+        impl<B: Backend> $tr<Tensor<B>> for &Tensor<B> {
+            type Output = Tensor<B>;
+            fn $method(self, rhs: Tensor<B>) -> Tensor<B> { $helper(self, &rhs) }
+        }
+        impl<B: Backend> $tr<&Tensor<B>> for Tensor<B> {
+            type Output = Tensor<B>;
+            fn $method(self, rhs: &Tensor<B>) -> Tensor<B> { $helper(&self, rhs) }
+        }
+        impl<B: Backend> $tr<Tensor<B>> for Tensor<B> {
+            type Output = Tensor<B>;
+            fn $method(self, rhs: Tensor<B>) -> Tensor<B> { $helper(&self, &rhs) }
+        }
+    };
+}
+
+impl_tensor_binop!(Add, add, binary_add);
+impl_tensor_binop!(Sub, sub, binary_sub);
+impl_tensor_binop!(Mul, mul, binary_mul);
+
+impl<B: Backend> Neg for &Tensor<B> {
+    type Output = Tensor<B>;
+    fn neg(self) -> Tensor<B> { neg_tensor(self) }
+}
+
+impl<B: Backend> Neg for Tensor<B> {
+    type Output = Tensor<B>;
+    fn neg(self) -> Tensor<B> { neg_tensor(&self) }
+}
+
+// ---------------------------------------------------------------------------
+// Scalar operations
+// ---------------------------------------------------------------------------
+
+fn scalar_binop<B: Backend>(
+    t: &Tensor<B>,
+    scalar: f32,
+    compute: impl Fn(&[f32], f32) -> Vec<f32>,
+    op: fn(TensorId, f32) -> Op,
+) -> Tensor<B> {
+    GRAPH.with(|g| {
+        let mut gr = g.borrow_mut();
+        let d = gr.storage[t.id.0].data.clone();
+        let s = gr.storage[t.id.0].shape.clone();
+        let result = compute(&d, scalar);
+        let rg = gr.storage[t.id.0].requires_grad;
+        let id = gr.alloc(result, s, rg, op(t.id, scalar));
+        Tensor::from_id(id)
+    })
+}
+
+impl<B: Backend> Mul<f32> for &Tensor<B> {
+    type Output = Tensor<B>;
+    fn mul(self, s: f32) -> Tensor<B> {
+        scalar_binop(self, s, |d, k| B::scale(d, k), Op::Scale)
+    }
+}
+
+impl<B: Backend> Mul<f32> for Tensor<B> {
+    type Output = Tensor<B>;
+    fn mul(self, s: f32) -> Tensor<B> {
+        scalar_binop(&self, s, |d, k| B::scale(d, k), Op::Scale)
+    }
+}
+
+impl<B: Backend> Mul<&Tensor<B>> for f32 {
+    type Output = Tensor<B>;
+    fn mul(self, t: &Tensor<B>) -> Tensor<B> {
+        scalar_binop(t, self, |d, k| B::scale(d, k), Op::Scale)
+    }
+}
+
+impl<B: Backend> Div<f32> for &Tensor<B> {
+    type Output = Tensor<B>;
+    fn div(self, s: f32) -> Tensor<B> {
+        assert!(s != 0.0, "Div by zero scalar");
+        let r = 1.0 / s;
+        scalar_binop(self, r, B::scale, Op::Scale)
+    }
+}
+
+impl<B: Backend> Div<f32> for Tensor<B> {
+    type Output = Tensor<B>;
+    fn div(self, s: f32) -> Tensor<B> {
+        assert!(s != 0.0, "Div by zero scalar");
+        let r = 1.0 / s;
+        scalar_binop(&self, r, B::scale, Op::Scale)
+    }
+}
+
+impl<B: Backend> Add<f32> for &Tensor<B> {
+    type Output = Tensor<B>;
+    fn add(self, s: f32) -> Tensor<B> {
+        scalar_binop(self, s, |d, k| d.iter().map(|&x| x + k).collect(), |id, _| Op::AddScalar(id))
+    }
+}
+
+impl<B: Backend> Add<f32> for Tensor<B> {
+    type Output = Tensor<B>;
+    fn add(self, s: f32) -> Tensor<B> {
+        scalar_binop(&self, s, |d, k| d.iter().map(|&x| x + k).collect(), |id, _| Op::AddScalar(id))
+    }
+}
+
+impl<B: Backend> Sub<f32> for &Tensor<B> {
+    type Output = Tensor<B>;
+    fn sub(self, s: f32) -> Tensor<B> {
+        scalar_binop(self, s, |d, k| d.iter().map(|&x| x - k).collect(), |id, _| Op::SubScalar(id))
+    }
+}
+
+impl<B: Backend> Sub<f32> for Tensor<B> {
+    type Output = Tensor<B>;
+    fn sub(self, s: f32) -> Tensor<B> {
+        scalar_binop(&self, s, |d, k| d.iter().map(|&x| x - k).collect(), |id, _| Op::SubScalar(id))
     }
 }
 

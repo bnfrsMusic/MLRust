@@ -1,14 +1,17 @@
+//! Example 2 — Sine regression
+//!
+//! Fits y = sin(x) on [0, 2π] with a small Tanh MLP and MSE loss,
+//! then measures train/test MAE on unseen points.
+//!
+//! Run with: `cargo run --example sine_regression`
+
 use mlrust::prelude::*;
 use std::f32::consts::PI;
-
-// ============================================================
-//  Helpers
-// ============================================================
 
 ///run one SGD step on a single (input, target) pair
 fn train_step<B: Backend>(
     network: &mut Network<B>,
-    optimizer: &Sgd,
+    optimizer: &mut Sgd,
     loss_fn: Loss,
     x_data: Vec<f32>,
     x_shape: Vec<usize>,
@@ -28,79 +31,14 @@ fn train_step<B: Backend>(
     l
 }
 
-// ============================================================
-//  Example 1 — XOR
-// ============================================================
+fn main() {
+    manual_seed(42); // deterministic run
 
-fn run_xor() {
-    println!("\n{}", "=".repeat(52));
-    println!("  Example 1: XOR");
-    println!("{}\n", "=".repeat(52));
-
-    let inputs: Vec<Vec<f32>> = vec![
-        vec![0.0, 0.0],
-        vec![0.0, 1.0],
-        vec![1.0, 0.0],
-        vec![1.0, 1.0],
-    ];
-    let targets: Vec<f32> = vec![0.0, 1.0, 1.0, 0.0];
-
-    let mut network = Network::<Cpu>::new()
-        .add_layer(2, 8, Activation::ReLU)
-        .add_layer(8, 1, Activation::Sigmoid);
-
-    network.print_summary();
-
-    let optimizer = Sgd::new(0.1);
-    let loss_fn   = Loss::Bce;
-
-    for epoch in 0..3000 {
-        let mut total = 0.0f32;
-        for (x, &t) in inputs.iter().zip(targets.iter()) {
-            total += train_step(
-                &mut network, &optimizer, loss_fn,
-                x.clone(), vec![2], vec![t],
-            );
-        }
-        if epoch % 500 == 0 {
-            println!("Epoch {:>4} | avg loss: {:.6}", epoch, total / 4.0);
-        }
-    }
-
-    println!("\n── Inference ──────────────────────────────────");
-    println!("{:<20} {:>8} {:>10} {:>8}", "Input", "Target", "Pred", "Round");
-    println!("{}", "-".repeat(50));
-    for (x, &t) in inputs.iter().zip(targets.iter()) {
-        let inp  = Tensor::<Cpu>::from_vec(x.clone(), vec![2]);
-        let pred = network.forward(&inp);
-        let p    = pred.item();
-        network.end_iter();
-        println!(
-            "{:<20} {:>8.0} {:>10.4} {:>8}",
-            format!("{:?}", x), t, p,
-            if p >= 0.5 { "1" } else { "0" }
-        );
-    }
-    let correct = inputs.iter().zip(targets.iter()).filter(|(x, &t)| {
-        let inp  = Tensor::<Cpu>::from_vec((*x).clone(), vec![2]);
-        let pred = network.forward(&inp);
-        let p    = pred.item();
-        network.end_iter();
-        (p >= 0.5) == (t >= 0.5)
-    }).count();
-    println!("\nAccuracy: {}/{} ({:.0}%)", correct, 4, correct as f32 / 4.0 * 100.0);
-}
-
-// ============================================================
-//  Example 2 — Sine regression
-// ============================================================
-
-fn run_sine() {
     println!("\n{}", "=".repeat(52));
     println!("  Example 2: Sine Regression");
     println!("{}\n", "=".repeat(52));
 
-    // ---- Generate data: 64 evenly-spaced points over [0, 2π] ----
+    // ---- Generate data: evenly-spaced points over [0, 2π] ----
     let n_total: usize = 128;
     let all_x: Vec<f32> = (0..n_total)
         .map(|i| i as f32 / (n_total - 1) as f32 * 2.0 * PI)
@@ -132,7 +70,7 @@ fn run_sine() {
 
     network.print_summary();
 
-    let optimizer = Sgd::new(0.01);
+    let mut optimizer = Sgd::new(0.01);
     let loss_fn   = Loss::Mse;
 
     // ---- Training ----------------------------------------------------------
@@ -146,7 +84,7 @@ fn run_sine() {
 
         for i in order {
             total += train_step(
-                &mut network, &optimizer, loss_fn,
+                &mut network, &mut optimizer, loss_fn,
                 vec![norm_x(train_x[i])], vec![1],
                 vec![norm_y(train_y[i])],
             );
@@ -156,7 +94,7 @@ fn run_sine() {
         }
     }
 
-    // ---- Evaluation on all 64 points ------------------------------------
+    // ---- Evaluation on all points -------------------------------------------
     println!("\n── Predictions on all {} points ──────────────────", n_total);
     println!("{:>6} {:>10} {:>10} {:>10} {:>8} {:>6}",
              "idx", "x", "y_true", "y_pred", "|error|", "split");
@@ -167,10 +105,11 @@ fn run_sine() {
     let mut n_test_only = 0usize;
 
     for (i, (&x, &y_true)) in all_x.iter().zip(all_y.iter()).enumerate() {
-        let inp  = Tensor::<Cpu>::from_vec(vec![norm_x(x)], vec![1]);
-        let pred = network.forward(&inp);
-        let y_pred = denorm_y(pred.item());
-        network.end_iter();
+        // Inference under no_grad: no graph history, arena stays flat.
+        let y_pred = no_grad(|| {
+            let inp  = Tensor::<Cpu>::from_vec(vec![norm_x(x)], vec![1]);
+            denorm_y(network.forward(&inp).item())
+        });
 
         let err = (y_pred - y_true).abs();
         let is_train = i % 2 == 0;
@@ -205,10 +144,4 @@ fn run_sine() {
         "\nThe test MAE measures how well the network interpolates\n\
          between training points it never saw during training."
     );
-}
-
-
-fn main() {
-    run_xor();
-    run_sine();
 }

@@ -40,17 +40,23 @@ pub(crate) enum Op {
     ElemMul(TensorId, TensorId),
     Neg(TensorId),
     Scale(TensorId, f32),
+    AddScalar(TensorId),
+    SubScalar(TensorId),
 
     // ---- Linear algebra ----------------------------------------------------
     /// 2D @ 2D.  lhs:[m,k]  rhs:[k,n]  out:[m,n]
     MatMul(TensorId, TensorId),
     /// W[rows,cols] @ x[cols] = y[rows]
     MatVec(TensorId, TensorId),
+    /// 2D transpose: A[rows,cols] -> A^T[cols,rows]
+    Transpose(TensorId),
 
     // ---- Activations -------------------------------------------------------
     Relu(TensorId),
     Sigmoid(TensorId),
     Tanh(TensorId),
+    /// Softmax over the last dimension.
+    Softmax(TensorId),
 
     // ---- Reductions --------------------------------------------------------
     /// Sum all elements to a scalar.
@@ -59,6 +65,9 @@ pub(crate) enum Op {
     // ---- Loss functions (return scalar) ------------------------------------
     MseLoss(TensorId, TensorId),
     BceLoss(TensorId, TensorId),
+    /// Cross-entropy on softmax outputs with one-hot targets:
+    /// L = -mean(sum_i t_i * log(p_i + eps))
+    CrossEntropyLoss(TensorId, TensorId),
 }
 
 // ---------------------------------------------------------------------------
@@ -67,6 +76,25 @@ pub(crate) enum Op {
 pub(crate) struct ComputeGraph {
     pub(crate) storage: Vec<TensorStorage>,
     pub(crate) ops: Vec<Op>,
+    /// When true, allocations are recorded as leaves (no graph history).
+    /// Set by `mlrust::no_grad` for inference / evaluation code.
+    pub(crate) no_grad: bool,
+}
+
+impl Op {
+    /// Input tensors recorded for this op (empty for leaves).
+    fn inputs(&self) -> Vec<TensorId> {
+        match self {
+            Op::Leaf => Vec::new(),
+            Op::Add(a, b) | Op::Sub(a, b) | Op::ElemMul(a, b)
+            | Op::MatMul(a, b) | Op::MatVec(a, b)
+            | Op::MseLoss(a, b) | Op::BceLoss(a, b)
+            | Op::CrossEntropyLoss(a, b) => vec![*a, *b],
+            Op::Neg(a) | Op::Scale(a, _) | Op::AddScalar(a) | Op::SubScalar(a)
+            | Op::Transpose(a) | Op::Relu(a) | Op::Sigmoid(a) | Op::Tanh(a)
+            | Op::Softmax(a) | Op::Sum(a) => vec![*a],
+        }
+    }
 }
 
 impl ComputeGraph {
@@ -74,10 +102,13 @@ impl ComputeGraph {
         Self {
             storage: Vec::new(),
             ops: Vec::new(),
+            no_grad: false,
         }
     }
 
     /// Allocate new tensor in arena and return its stable ID.
+    /// Under `no_grad` the op is recorded as `Leaf` so the tensor carries
+    /// no backward history.
     pub(crate) fn alloc(
         &mut self,
         data: Vec<f32>,
@@ -86,6 +117,7 @@ impl ComputeGraph {
         op: Op,
     ) -> TensorId {
         let id = TensorId(self.storage.len());
+        let op = if self.no_grad { Op::Leaf } else { op };
         self.storage.push(TensorStorage {
             data,
             shape,
@@ -96,10 +128,25 @@ impl ComputeGraph {
         id
     }
 
-    ///clear only the gradients of the specified tensors 
-    pub(crate) fn zero_grad_for(&mut self, ids: &[TensorId]) {
-        for &id in ids {
-            self.storage[id.0].grad = None;
+    // -----------------------------------------------------------------------
+    // no_grad support: remember where the region started, then drop every
+    // tensor allocated inside it on exit (inference tensors are transient).
+    // -----------------------------------------------------------------------
+
+    /// Enter a no-grad region. Returns `(mark, previous_flag)` for the
+    /// matching `end_no_grad` call. Nested regions are allowed; only the
+    /// outermost one truncates.
+    pub(crate) fn begin_no_grad(&mut self) -> (usize, bool) {
+        let mark = self.storage.len();
+        let prev = std::mem::replace(&mut self.no_grad, true);
+        (mark, prev)
+    }
+
+    pub(crate) fn end_no_grad(&mut self, mark: usize, prev: bool) {
+        self.no_grad = prev;
+        if !prev {
+            self.storage.truncate(mark);
+            self.ops.truncate(mark);
         }
     }
 
@@ -159,7 +206,28 @@ impl ComputeGraph {
         let root_len = self.storage[root.0].data.len();
         self.storage[root.0].grad = Some(vec![1.0f32; root_len]);
 
+        // Only propagate through tensors that actually produced `root`.
+        // The arena also holds tensors from earlier iterations whose grad
+        // slots may still be populated; a bare linear scan would re-fire
+        // those stale gradients (this is what `Network::end_iter()`
+        // compaction avoids — reachability makes backward correct even
+        // for raw-tensor training loops that never compact).
+        let mut reachable = vec![false; self.storage.len()];
+        let mut stack = vec![root.0];
+        reachable[root.0] = true;
+        while let Some(id) = stack.pop() {
+            for input in self.ops[id].inputs() {
+                if !reachable[input.0] {
+                    reachable[input.0] = true;
+                    stack.push(input.0);
+                }
+            }
+        }
+
         for i in (0..=root.0).rev() {
+            if !reachable[i] {
+                continue;
+            }
             // Clone gradient and op so we can mutably borrow storage later.
             let grad = match self.storage[i].grad.clone() {
                 Some(g) => g,
@@ -171,22 +239,41 @@ impl ComputeGraph {
                 Op::Leaf => { /* gradient has arrived at a leaf -> nothing to propagate */ }
 
                 // ---- Elementwise -------------------------------------------
+                // Add/Sub/ElemMul: the rhs operand may have been broadcast
+                // against a larger lhs, so its gradient must be folded back.
                 Op::Add(lhs, rhs) => {
                     self.accumulate_grad(lhs, grad.clone());
-                    self.accumulate_grad(rhs, grad);
+                    let rg = self.unbroadcast_grad(rhs, &grad);
+                    self.accumulate_grad(rhs, rg);
                 }
 
                 Op::Sub(lhs, rhs) => {
                     self.accumulate_grad(lhs, grad.clone());
-                    let neg: Vec<f32> = grad.iter().map(|&g| -g).collect();
-                    self.accumulate_grad(rhs, neg);
+                    let mut rg = self.unbroadcast_grad(rhs, &grad);
+                    for g in rg.iter_mut() {
+                        *g = -*g;
+                    }
+                    self.accumulate_grad(rhs, rg);
                 }
 
                 Op::ElemMul(lhs, rhs) => {
                     let ld = self.storage[lhs.0].data.clone();
                     let rd = self.storage[rhs.0].data.clone();
-                    let gl: Vec<f32> = grad.iter().zip(rd.iter()).map(|(g, r)| g * r).collect();
-                    let gr: Vec<f32> = grad.iter().zip(ld.iter()).map(|(g, l)| g * l).collect();
+                    let equal_len = ld.len() == rd.len();
+                    let gl: Vec<f32> = if equal_len {
+                        grad.iter().zip(rd.iter()).map(|(g, r)| g * r).collect()
+                    } else {
+                        // rhs was broadcast: cycle its values across the larger lhs
+                        let rl = rd.len();
+                        grad.iter().enumerate()
+                            .map(|(l, &g)| g * rd[l % rl])
+                            .collect()
+                    };
+                    // ∂L/∂rhs = unbroadcast(grad ⊙ lhs)
+                    let gr_full: Vec<f32> = grad.iter().zip(ld.iter())
+                        .map(|(g, l)| g * l)
+                        .collect();
+                    let gr = self.unbroadcast_grad(rhs, &gr_full);
                     self.accumulate_grad(lhs, gl);
                     self.accumulate_grad(rhs, gr);
                 }
@@ -199,6 +286,21 @@ impl ComputeGraph {
                 Op::Scale(input, scalar) => {
                     let sg: Vec<f32> = grad.iter().map(|&g| g * scalar).collect();
                     self.accumulate_grad(input, sg);
+                }
+
+                // d(x +/- c)/dx = 1 -> gradient passes through unchanged
+                Op::AddScalar(input) => {
+                    self.accumulate_grad(input, grad);
+                }
+
+                Op::SubScalar(input) => {
+                    self.accumulate_grad(input, grad);
+                }
+
+                Op::Transpose(input) => {
+                    let os = self.storage[i].shape.clone(); // output: [cols, rows]
+                    let gt = B::transpose(&grad, os[0], os[1]); // back to [rows, cols]
+                    self.accumulate_grad(input, gt);
                 }
 
                 // ---- Linear algebra ----------------------------------------
@@ -265,6 +367,28 @@ impl ComputeGraph {
                     self.accumulate_grad(input, gi);
                 }
 
+                // Softmax over the last dim, with p = output (post-softmax):
+                // dL/dx_k = p_k * (g_k - sum_j p_j * g_j)   (per last-dim slice)
+                Op::Softmax(input) => {
+                    let od = self.storage[i].data.clone();
+                    let s = self.storage[i].shape.clone();
+                    let last = if s.is_empty() { od.len() } else { s[s.len() - 1] };
+                    // last == 0 implies an empty tensor; max(1) keeps the division safe
+                    let outer = od.len() / last.max(1);
+                    let mut gi = vec![0.0f32; od.len()];
+                    for o in 0..outer {
+                        let row_p = &od[o * last..(o + 1) * last];
+                        let row_g = &grad[o * last..(o + 1) * last];
+                        let dot: f32 = row_p.iter().zip(row_g.iter())
+                            .map(|(p, g)| p * g)
+                            .sum();
+                        for k in 0..last {
+                            gi[o * last + k] = row_p[k] * (row_g[k] - dot);
+                        }
+                    }
+                    self.accumulate_grad(input, gi);
+                }
+
                 // ---- reductions --------------------------------------------
                 // Sum: gradient fans out equally to every input element.
                 Op::Sum(input) => {
@@ -294,13 +418,46 @@ impl ComputeGraph {
                     let n = pd.len() as f32;
                     let gp: Vec<f32> = pd.iter().zip(td.iter())
                         .map(|(&p, &t)| {
-                            let pc = p.max(EPS).min(1.0 - EPS);
+                            let pc = p.clamp(EPS, 1.0 - EPS);
                             grad[0] * (-t / pc + (1.0 - t) / (1.0 - pc)) / n
                         })
                         .collect();
                     self.accumulate_grad(pred, gp);
                 }
+
+                // CE = -mean(sum_i t_i * log(p_i + eps))   (p = softmax output)
+                // ∂L/∂p_i = -t_i / (p_i + eps) / n
+                Op::CrossEntropyLoss(pred, target) => {
+                    const EPS: f32 = 1e-7;
+                    let pd = self.storage[pred.0].data.clone();
+                    let td = self.storage[target.0].data.clone();
+                    let n = pd.len() as f32;
+                    let gp: Vec<f32> = pd.iter().zip(td.iter())
+                        .map(|(&p, &t)| grad[0] * (-t / (p + EPS)) / n)
+                        .collect();
+                    self.accumulate_grad(pred, gp);
+                }
             }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Gradient of an operand that may have been broadcast against a larger
+    // lhs.  If the operand already has the full shape, the gradient passes
+    // through; otherwise it is folded back by summing over the broadcast
+    // dimensions (the rhs shape is a suffix of the lhs shape, so in row-major
+    // order element `l` of the gradient maps to element `l % rhs_len`).
+    // -----------------------------------------------------------------------
+    fn unbroadcast_grad(&self, id: TensorId, grad: &[f32]) -> Vec<f32> {
+        let len: usize = self.storage[id.0].shape.iter().product();
+        if len == 0 || len == grad.len() {
+            grad.to_vec()
+        } else {
+            let mut out = vec![0.0f32; len];
+            for (l, &g) in grad.iter().enumerate() {
+                out[l % len] += g;
+            }
+            out
         }
     }
 }

@@ -1,7 +1,6 @@
-use ndarray::{Array2, ArrayView2};
-use ndarray_rand::RandomExt;
-use ndarray_rand::rand_distr::StandardNormal;
+use ndarray::ArrayView2;
 use super::Backend;
+use crate::random;
 
 /// The CPU backend
 /// Uses ndarray and Rust iterators
@@ -11,9 +10,7 @@ pub struct Cpu;
 impl Backend for Cpu {
     fn randn(shape: &[usize]) -> Vec<f32> {
         let total: usize = shape.iter().product();
-        Array2::<f32>::random((total, 1), StandardNormal)
-            .into_raw_vec_and_offset()
-            .0
+        random::normal(total)
     }
 
     fn matmul(a: &[f32], m: usize, k: usize, b: &[f32], n: usize) -> Vec<f32> {

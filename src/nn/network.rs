@@ -11,7 +11,7 @@ struct LayerEntry<B: Backend> {
 
 ///Sequential feed-forward network.
 pub struct Network<B: Backend> {
-    pub(crate) layers: Vec<LayerEntry<B>>,
+    layers: Vec<LayerEntry<B>>,
 }
 
 impl<B: Backend> Network<B> {
